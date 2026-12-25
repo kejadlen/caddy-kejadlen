@@ -225,7 +225,8 @@ jobs:
             echo
             echo "Images pushed:"
             echo
-            sed 's/^/    /' <<< "$STEPS_META_OUTPUTS_TAGS"
+            mapfile -t tags <<< "$STEPS_META_OUTPUTS_TAGS"
+            printf '    %s\n' "${tags[@]}"
           } > notes.md
 
           # A same-day rebuild reuses the image tag, so reuse the release too.
