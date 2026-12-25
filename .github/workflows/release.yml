@@ -1,6 +1,8 @@
 name: release
 
 on:
+  schedule:
+    - cron: "37 13 * * *"
   workflow_dispatch:
     inputs:
       caddy-version:
@@ -27,18 +29,22 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
+  resolve:
     runs-on: ubuntu-latest
     permissions:
-      contents: write # checkout, and cut the release.
-      packages: write # push image to GHCR.
+      contents: read # read existing GitHub releases.
+    outputs:
+      release: ${{ steps.versions.outputs.release }}
+      caddy: ${{ steps.versions.outputs.caddy }}
+      calver: ${{ steps.versions.outputs.calver }}
+      latest: ${{ steps.versions.outputs.latest }}
+      tailscale: ${{ steps.versions.outputs.tailscale }}
+      tailscale_com: ${{ steps.versions.outputs.tailscale_com }}
+      ratelimit: ${{ steps.versions.outputs.ratelimit }}
+      dnsimple: ${{ steps.versions.outputs.dnsimple }}
+      table: ${{ steps.versions.outputs.table }}
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
       - name: Resolve versions
         id: versions
         env:
@@ -59,6 +65,12 @@ jobs:
             exit 1
           fi
           if ! docker manifest inspect "caddy:$caddy-builder" > /dev/null; then
+            # Docker Hub lags Caddy releases, so a scheduled run waits for the next day.
+            if [[ $GITHUB_EVENT_NAME == schedule ]]; then
+              echo "::warning::caddy:$caddy-builder isn't on Docker Hub yet; skipping."
+              echo "release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
             echo "::error::caddy:$caddy-builder isn't on Docker Hub. Check the version, or wait for the official image to publish it."
             exit 1
           fi
@@ -93,10 +105,39 @@ jobs:
             exit 1
           fi
 
+          table=$(cat <<EOF
+          | Component | Version |
+          | --- | --- |
+          | Caddy | $caddy |
+          | caddy-tailscale | $tailscale |
+          | tailscale.com | $tailscale_com |
+          | caddy-ratelimit | $ratelimit |
+          | caddy-dns/dnsimple | $dnsimple |
+          EOF
+          )
+          echo "$table" >> "$GITHUB_STEP_SUMMARY"
+
+          # Manual runs always release; scheduled runs only when a version changed
+          # since the newest release of this Caddy version, whose notes open with the table.
+          release=true
+          if [[ $GITHUB_EVENT_NAME == schedule ]]; then
+            # Tags end in a zero-padded calver, so the greatest tag is the newest.
+            releases=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq '.[].tagName')
+            previous=$(awk -v prefix="v$caddy-" 'index($0, prefix) == 1' <<< "$releases" | sort | tail -n 1)
+            if [[ -n $previous ]]; then
+              notes=$(gh release view "$previous" --repo "$GITHUB_REPOSITORY" --json body --jq .body | tr -d '\r')
+              if [[ $notes == "$table"$'\n\n'* ]]; then
+                echo "Nothing changed since $previous; skipping." | tee -a "$GITHUB_STEP_SUMMARY"
+                release=false
+              fi
+            fi
+          fi
+
           is_latest=false
           [[ $caddy == "$latest" ]] && is_latest=true
 
           {
+            echo "release=$release"
             echo "caddy=$caddy"
             echo "calver=$(date -u +%Y.%m.%d)"
             echo "latest=$is_latest"
@@ -104,17 +145,24 @@ jobs:
             echo "tailscale_com=$tailscale_com"
             echo "ratelimit=$ratelimit"
             echo "dnsimple=$dnsimple"
+            echo "table<<TABLE_EOF"
+            echo "$table"
+            echo "TABLE_EOF"
           } >> "$GITHUB_OUTPUT"
 
-          {
-            echo "| Component | Version |"
-            echo "| --- | --- |"
-            echo "| Caddy | $caddy |"
-            echo "| caddy-tailscale | $tailscale |"
-            echo "| tailscale.com | $tailscale_com |"
-            echo "| caddy-ratelimit | $ratelimit |"
-            echo "| caddy-dns/dnsimple | $dnsimple |"
-          } >> "$GITHUB_STEP_SUMMARY"
+  release:
+    needs: resolve
+    if: needs.resolve.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # checkout, and cut the release.
+      packages: write # push image to GHCR.
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -126,14 +174,14 @@ jobs:
           images: ghcr.io/kejadlen/caddy-kejadlen
           flavor: latest=false
           tags: |
-            type=raw,value=${{ steps.versions.outputs.caddy }}-${{ steps.versions.outputs.calver }}
-            type=raw,value=${{ steps.versions.outputs.caddy }}
-            type=raw,value=latest,enable=${{ steps.versions.outputs.latest }}
+            type=raw,value=${{ needs.resolve.outputs.caddy }}-${{ needs.resolve.outputs.calver }}
+            type=raw,value=${{ needs.resolve.outputs.caddy }}
+            type=raw,value=latest,enable=${{ needs.resolve.outputs.latest }}
           labels: |
-            dev.kejadlen.caddy-tailscale.version=${{ steps.versions.outputs.tailscale }}
-            dev.kejadlen.tailscale.version=${{ steps.versions.outputs.tailscale_com }}
-            dev.kejadlen.caddy-ratelimit.version=${{ steps.versions.outputs.ratelimit }}
-            dev.kejadlen.caddy-dnsimple.version=${{ steps.versions.outputs.dnsimple }}
+            dev.kejadlen.caddy-tailscale.version=${{ needs.resolve.outputs.tailscale }}
+            dev.kejadlen.tailscale.version=${{ needs.resolve.outputs.tailscale_com }}
+            dev.kejadlen.caddy-ratelimit.version=${{ needs.resolve.outputs.ratelimit }}
+            dev.kejadlen.caddy-dnsimple.version=${{ needs.resolve.outputs.dnsimple }}
 
       - name: Log in to the Container registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -148,11 +196,11 @@ jobs:
           context: .
           push: true
           build-args: |
-            CADDY_VERSION=${{ steps.versions.outputs.caddy }}
-            CADDY_TAILSCALE_VERSION=${{ steps.versions.outputs.tailscale }}
-            TAILSCALE_VERSION=${{ steps.versions.outputs.tailscale_com }}
-            CADDY_RATELIMIT_VERSION=${{ steps.versions.outputs.ratelimit }}
-            CADDY_DNSIMPLE_VERSION=${{ steps.versions.outputs.dnsimple }}
+            CADDY_VERSION=${{ needs.resolve.outputs.caddy }}
+            CADDY_TAILSCALE_VERSION=${{ needs.resolve.outputs.tailscale }}
+            TAILSCALE_VERSION=${{ needs.resolve.outputs.tailscale_com }}
+            CADDY_RATELIMIT_VERSION=${{ needs.resolve.outputs.ratelimit }}
+            CADDY_DNSIMPLE_VERSION=${{ needs.resolve.outputs.dnsimple }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
@@ -161,28 +209,19 @@ jobs:
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          STEPS_VERSIONS_OUTPUTS_CADDY: ${{ steps.versions.outputs.caddy }}
-          STEPS_VERSIONS_OUTPUTS_CALVER: ${{ steps.versions.outputs.calver }}
-          STEPS_VERSIONS_OUTPUTS_TAILSCALE: ${{ steps.versions.outputs.tailscale }}
-          STEPS_VERSIONS_OUTPUTS_TAILSCALE_COM: ${{ steps.versions.outputs.tailscale_com }}
-          STEPS_VERSIONS_OUTPUTS_RATELIMIT: ${{ steps.versions.outputs.ratelimit }}
-          STEPS_VERSIONS_OUTPUTS_DNSIMPLE: ${{ steps.versions.outputs.dnsimple }}
+          NEEDS_RESOLVE_OUTPUTS_CADDY: ${{ needs.resolve.outputs.caddy }}
+          NEEDS_RESOLVE_OUTPUTS_CALVER: ${{ needs.resolve.outputs.calver }}
+          NEEDS_RESOLVE_OUTPUTS_TABLE: ${{ needs.resolve.outputs.table }}
           STEPS_META_OUTPUTS_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           set -euo pipefail
 
-          tag="v$STEPS_VERSIONS_OUTPUTS_CADDY-$STEPS_VERSIONS_OUTPUTS_CALVER"
+          tag="v$NEEDS_RESOLVE_OUTPUTS_CADDY-$NEEDS_RESOLVE_OUTPUTS_CALVER"
 
           # Indented code blocks instead of fences: backticks in --notes-file are
           # fine, but these notes also go through echo.
           {
-            echo "| Component | Version |"
-            echo "| --- | --- |"
-            echo "| Caddy | $STEPS_VERSIONS_OUTPUTS_CADDY |"
-            echo "| caddy-tailscale | $STEPS_VERSIONS_OUTPUTS_TAILSCALE |"
-            echo "| tailscale.com | $STEPS_VERSIONS_OUTPUTS_TAILSCALE_COM |"
-            echo "| caddy-ratelimit | $STEPS_VERSIONS_OUTPUTS_RATELIMIT |"
-            echo "| caddy-dns/dnsimple | $STEPS_VERSIONS_OUTPUTS_DNSIMPLE |"
+            echo "$NEEDS_RESOLVE_OUTPUTS_TABLE"
             echo
             echo "Images pushed:"
             echo

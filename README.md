@@ -14,7 +14,12 @@ A [Caddy](https://caddyserver.com) image with the
 
 ## Release
 
-Run the release workflow from the Actions tab, or from the terminal:
+The release workflow runs daily at 13:37 UTC with the latest versions. A
+scheduled run releases only when one of those versions differs from the newest
+release of the same Caddy version.
+
+To release by hand, even when nothing changed, run the release workflow from
+the Actions tab, or from the terminal:
 
 ```sh
 just release [caddy] [tailscale] [ratelimit] [dnsimple]
