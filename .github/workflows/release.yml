@@ -139,7 +139,7 @@ jobs:
           {
             echo "release=$release"
             echo "caddy=$caddy"
-            echo "calver=$(date -u +%Y.%m.%d)"
+            echo "calver=$(date -u +%Y%m%d)"
             echo "latest=$is_latest"
             echo "tailscale=$tailscale"
             echo "tailscale_com=$tailscale_com"
